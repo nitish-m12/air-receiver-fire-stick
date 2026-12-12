@@ -8,7 +8,7 @@ import io.netty.channel.*
 import io.netty.channel.nio.NioEventLoopGroup
 import io.netty.channel.socket.SocketChannel
 import io.netty.channel.socket.nio.NioServerSocketChannel
-import io.netty.handler.codec.LineBasedFrameDecoder
+import io.netty.handler.codec.ByteToMessageDecoder
 import io.netty.handler.codec.string.StringDecoder
 import io.netty.handler.codec.string.StringEncoder
 import kotlinx.coroutines.Dispatchers
@@ -137,50 +137,37 @@ class RTSPServer(
     /**
      * RTSP Request decoder
      */
-    private class RTSPDecoder : ChannelInboundHandlerAdapter() {
-        private val buffer = StringBuilder()
-        private var contentLength = 0
-        private var headersDone = false
-
-        override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
-            if (msg is ByteBuf) {
-                val data = msg.toString(StandardCharsets.UTF_8)
-                buffer.append(data)
-                msg.release()
-
-                // Parse RTSP message
-                while (buffer.isNotEmpty()) {
-                    if (!headersDone) {
-                        val headerEnd = buffer.indexOf("\r\n\r\n")
-                        if (headerEnd == -1) break
-
-                        val headers = buffer.substring(0, headerEnd)
-                        buffer.delete(0, headerEnd + 4)
-                        headersDone = true
-
-                        // Parse Content-Length
-                        val clMatch = "Content-Length:\\s*(\\d+)".toRegex(RegexOption.IGNORE_CASE)
-                            .find(headers)
-                        contentLength = clMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
-
-                        if (contentLength == 0) {
-                            ctx.fireChannelRead(RTSPMessage.parse(headers, ""))
-                            headersDone = false
-                        }
-                    }
-
-                    if (headersDone && buffer.length >= contentLength) {
-                        val body = buffer.substring(0, contentLength)
-                        buffer.delete(0, contentLength)
-                        headersDone = false
-
-                        // We need to reconstruct headers here - simplified for now
-                        ctx.fireChannelRead(RTSPMessage("", "", emptyMap(), body))
-                    } else if (headersDone) {
-                        break
-                    }
+    private class RTSPDecoder : ByteToMessageDecoder() {
+        override fun decode(ctx: ChannelHandlerContext, input: ByteBuf, out: MutableList<Any>) {
+            val start = input.readerIndex()
+            val end = input.writerIndex()
+            var headerEnd = -1
+            for (i in start until end - 3) {
+                if (input.getByte(i).toInt() == 13 && input.getByte(i + 1).toInt() == 10 &&
+                    input.getByte(i + 2).toInt() == 13 && input.getByte(i + 3).toInt() == 10) {
+                    headerEnd = i
+                    break
                 }
             }
+            if (headerEnd < 0) {
+                if (input.readableBytes() > 65536) ctx.close()
+                return
+            }
+            val headers = input.toString(start, headerEnd - start, StandardCharsets.US_ASCII)
+            val request = RTSPMessage.parse(headers, "")
+            val lengthHeader = request.headers.entries.firstOrNull {
+                it.key.equals("Content-Length", ignoreCase = true)
+            }?.value
+            val length = if (lengthHeader == null) 0 else lengthHeader.toIntOrNull() ?: -1
+            if (length < 0 || length > 8 * 1024 * 1024 || headerEnd - start > 65536) {
+                ctx.close()
+                return
+            }
+            if (end - headerEnd - 4 < length) return
+            input.readerIndex(headerEnd + 4)
+            val bytes = ByteArray(length)
+            input.readBytes(bytes)
+            out.add(request.copy(body = String(bytes, StandardCharsets.UTF_8), rawBody = bytes))
         }
     }
 
@@ -212,7 +199,8 @@ class RTSPServer(
         val method: String,
         val uri: String,
         val headers: Map<String, String>,
-        val body: String
+        val body: String,
+        val rawBody: ByteArray = body.toByteArray(StandardCharsets.UTF_8)
     ) {
         companion object {
             fun parse(headerSection: String, body: String): RTSPMessage {
@@ -223,7 +211,7 @@ class RTSPServer(
                 val method = requestLine.getOrElse(0) { "" }
                 val uri = requestLine.getOrElse(1) { "" }
 
-                val headers = mutableMapOf<String, String>()
+                val headers = java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER)
                 for (i in 1 until lines.size) {
                     val line = lines[i]
                     val colonIndex = line.indexOf(':')
@@ -258,7 +246,7 @@ class RTSPServer(
         private var sessionId: String? = null
 
         override fun channelRead0(ctx: ChannelHandlerContext, msg: RTSPMessage) {
-            Timber.d("RTSP: ${msg.method} ${msg.uri}")
+            Timber.i("RTSP: ${msg.method} ${msg.uri.substringBefore('?')} bodyBytes=${msg.rawBody.size}")
 
             cseq = msg.headers["CSeq"]?.toIntOrNull() ?: 0
 
